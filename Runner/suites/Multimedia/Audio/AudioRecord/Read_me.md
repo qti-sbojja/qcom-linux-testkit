@@ -128,6 +128,21 @@ become current-run failures. Missing kernel-log access is reported as a
 diagnostic limitation, never proof of a healthy DSP. `--no-dmesg` disables kernel
 capture and the extra observation window, but retains sysfs failure diagnostics.
 
+A registration or audio-server failure is remembered for the rest of the boot
+under `/run/qcom-linux-testkit-audio/` (override with `AUDIO_BOOT_GATE_DIR`),
+keyed by the kernel boot ID. Later capture tests of the same boot probe once,
+without the full wait, the 15-second observation or the service recovery, and
+fail at once with the earlier reason. A missing sound card and an unreachable
+audio server are each remembered for both directions, so once playback has
+waited for the server and failed, record fails at once and does not wait
+again, and the other way round. If the probe succeeds, the memory is dropped
+and the test continues normally. The per-test remoteproc health check is not
+skipped.
+
+When the audio server is PipeWire or not yet running and the test fails, the
+state of `pipewire`, `wireplumber` and `pipewire-pulse` is printed once with
+their journal of the whole boot (`AUDIO-SERVER-BOOT`).
+
 Preflight retains the complete kernel snapshot. Scanner output is kept in
 `kernel_capture.log`, but only current-window audio/selected-remoteproc events
 are replayed. Unrelated PCIe/Ethernet messages and benign dummy-regulator context

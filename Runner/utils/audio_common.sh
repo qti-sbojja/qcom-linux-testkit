@@ -2662,6 +2662,86 @@ audio_overlay_units_idle() {
   ' "$1" "$2"
 }
 
+# audio_boot_gate_file <kind>
+# Print the marker path of one boot-level failure kind. Every test is a separate
+# process, so the marker lives under /run, which is cleared on each boot. No
+# stdout other than the path.
+audio_boot_gate_file() {
+  printf '%s/%s\n' "${AUDIO_BOOT_GATE_DIR:-/run/qcom-linux-testkit-audio}" "$1"
+}
+
+# audio_boot_gate_boot_id
+# Print the kernel boot ID, or "unknown" when it cannot be read. Markers carry it
+# so one left behind by an earlier boot is never honoured.
+audio_boot_gate_boot_id() {
+  cat /proc/sys/kernel/random/boot_id 2>/dev/null || printf '%s\n' unknown
+}
+
+# audio_boot_gate_failure <kind>
+# Return 0 and set AUDIO_BOOT_GATE_REASON when an earlier test of this boot
+# recorded that boot-level failure kind, otherwise return 1 with an empty reason.
+# A recorded failure only shortens the wait. Callers still probe once, so a
+# problem that has since been fixed is noticed. No stdout, read-only.
+audio_boot_gate_failure() {
+  AUDIO_BOOT_GATE_REASON=""
+  abgf_file="$(audio_boot_gate_file "$1")"
+  [ -r "$abgf_file" ] || return 1
+  abgf_id="$(audio_boot_gate_boot_id)"
+  [ "$abgf_id" != unknown ] || return 1
+  [ "$(sed -n '1p' "$abgf_file" 2>/dev/null)" = "$abgf_id" ] || return 1
+  AUDIO_BOOT_GATE_REASON="$(sed -n '2p' "$abgf_file" 2>/dev/null)"
+  return 0
+}
+
+# audio_boot_gate_record_failure <kind> <reason>
+# Remember a boot-level failure for the remaining tests of this boot. Write the
+# marker atomically and keep the reason on one line. Silently do nothing when the
+# boot ID or the marker directory is unavailable, the test then behaves as it did
+# before the gate existed. Always returns 0, no stdout.
+audio_boot_gate_record_failure() {
+  abgr_id="$(audio_boot_gate_boot_id)"
+  [ "$abgr_id" != unknown ] || return 0
+  mkdir -p "${AUDIO_BOOT_GATE_DIR:-/run/qcom-linux-testkit-audio}" 2>/dev/null || return 0
+  abgr_file="$(audio_boot_gate_file "$1")"
+  abgr_reason="$(printf '%s' "$2" | tr '\n' ' ')"
+  if printf '%s\n%s\n' "$abgr_id" "$abgr_reason" >"$abgr_file.$$" 2>/dev/null; then
+    mv -f "$abgr_file.$$" "$abgr_file" 2>/dev/null || rm -f "$abgr_file.$$" 2>/dev/null
+  else
+    rm -f "$abgr_file.$$" 2>/dev/null
+  fi
+  return 0
+}
+
+# audio_boot_gate_clear <kind>
+# Forget a boot-level failure that no longer reproduces. Always returns 0.
+audio_boot_gate_clear() {
+  rm -f "$(audio_boot_gate_file "$1")" 2>/dev/null
+  return 0
+}
+
+# audio_report_audio_server_boot_logs <artifact-directory>
+# Print the PipeWire, WirePlumber and pipewire-pulse unit state with their journal
+# of the whole current boot. The stream-window journal starts with the test and a
+# server that never started has no startup identity, so both are empty exactly
+# when the boot journal is needed. Print once per runner. Nothing is printed for
+# a backend other than PipeWire. Read-only, never changes a verdict, returns 0.
+audio_report_audio_server_boot_logs() {
+  case "${AUDIO_BACKEND:-}" in
+    ''|pipewire)
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+  [ "${AUDIO_SERVER_LOGS_PRINTED:-0}" -eq 0 ] || return 0
+  AUDIO_SERVER_LOGS_PRINTED=1
+  mkdir -p "$1" 2>/dev/null || return 0
+  log_info "Audio server (PipeWire/WirePlumber) state and journal of this boot follow"
+  audio_record_server_diagnostics "$1/server-boot.log" "1970-01-01 00:00:00" readiness || true
+  log_file_with_label AUDIO-SERVER-BOOT "$1/server-boot.log" 180
+  return 0
+}
+
 # audio_overlay_failure_diagnostics <artifact-directory> <journal-since>
 # Reuse bounded server/session diagnostics before incomplete-setup rollback can
 # replace crash evidence. Replay retained evidence to stdout. Diagnostic tools
@@ -2674,6 +2754,7 @@ audio_overlay_failure_diagnostics() {
     printf 'PipeWire node inventory unavailable, rc=%s\n' "$?" >>"$aofd_dir/failure-nodes.log"
   log_file_with_label AUDIO-OVERLAY-SERVER "$aofd_dir/failure-server.log" 180
   log_file_with_label AUDIO-OVERLAY-NODES "$aofd_dir/failure-nodes.log" 60
+  audio_report_audio_server_boot_logs "$aofd_dir"
   aofd_init_rc=0
   audio_check_overlay_initialization_errors "$aofd_dir/failure-server.log" \
     "$aofd_dir/initialization-errors.log" || aofd_init_rc=$?
@@ -2875,6 +2956,23 @@ audio_overlay_client_prerequisites() (
   return 0
 )
 
+# audio_overlay_record_server_failure <direction> <reason>
+# Remember for the rest of this boot that the overlay audio server did not become
+# ready. When the server cannot be reached at all, playback and capture share the
+# failure ("audio-server"), so the other direction does not run either. When it
+# answers, only the missing route of this direction is remembered
+# ("audio-server-<direction>"), as that says nothing about the other direction.
+# One bounded control-plane query decides. Always returns 0, no stdout.
+audio_overlay_record_server_failure() {
+  if audio_run_helper_as_test_user --require-session \
+       audio_backend_ready pipewire >/dev/null 2>&1; then
+    audio_boot_gate_record_failure "audio-server-$1" "$2"
+  else
+    audio_boot_gate_record_failure audio-server "$2"
+  fi
+  return 0
+}
+
 # audio_validate_overlay_readiness <playback|capture|loopback> <route> [capture-route]
 # Check image-provided clients, then prepare desktop runtime for both explicit
 # and detected overlays. Validate heap access and PipeWire after DSP preparation, in
@@ -2915,11 +3013,36 @@ audio_validate_overlay_readiness() {
       avor_timeout=120
       ;;
   esac
+  # An audio server that did not come up for an earlier test of this boot is not
+  # waited for again. Probe the route once, fail at once if it is still missing,
+  # otherwise continue through the normal path and forget the earlier failure.
+  avor_known=""
+  for avor_gate in audio-server "audio-server-$avor_direction"; do
+    if audio_boot_gate_failure "$avor_gate"; then
+      avor_known="$AUDIO_BOOT_GATE_REASON"
+      break
+    fi
+  done
+  if [ -n "$avor_known" ]; then
+    log_info "Audio server readiness already failed earlier in this boot, probing $avor_direction once without waiting: $avor_known"
+    if audio_wait_overlay_route "$avor_direction" "$avor_requested" \
+         "$LOGDIR/overlay-services/route-check" 0 "$avor_capture"; then
+      audio_boot_gate_clear audio-server
+      audio_boot_gate_clear "audio-server-$avor_direction"
+    else
+      AUDIO_OVERLAY_FAILURE_REASON="Audio server readiness already failed earlier in this boot ($avor_known), $avor_direction route '$avor_requested' is still not ready, not repeating the ${avor_timeout}s wait and service recovery"
+      log_fail "$AUDIO_OVERLAY_FAILURE_REASON"
+      # The server journal of this boot was printed by the test that failed first.
+      AUDIO_SERVER_LOGS_PRINTED=1
+      return 1
+    fi
+  fi
   avor_modem=0
   if audio_overlay_modem_selected; then
     avor_modem=1
   fi
   if ! audio_prepare_modem_overlay_services "$avor_direction" "$avor_requested" "$avor_timeout" "$avor_capture"; then
+    audio_overlay_record_server_failure "$avor_direction" "overlay service preparation failed for $avor_direction route '$avor_requested'"
     audio_overlay_failure_diagnostics "$LOGDIR/overlay-services" "$avor_since"
     return 1
   fi
@@ -2940,6 +3063,7 @@ audio_validate_overlay_readiness() {
   fi
   AUDIO_OVERLAY_FAILURE_REASON="Image-provided overlay PipeWire or requested $avor_direction route '$avor_requested' capture_route='${avor_capture:-not-applicable}' is not ready, inspect service/session and AudioReach configuration in $LOGDIR/overlay-services"
   log_fail "$AUDIO_OVERLAY_FAILURE_REASON"
+  audio_overlay_record_server_failure "$avor_direction" "route '$avor_requested' was not ready within ${avor_timeout}s for $avor_direction"
   audio_overlay_failure_diagnostics "$LOGDIR/overlay-services" "$avor_since"
   return 1
 }
@@ -3220,6 +3344,7 @@ audio_discovery_finish() {
     else
       adf_reason="$adf_reason, inspect the retained ALSA probe logs, runtime routing and image audio services"
     fi
+    audio_report_audio_server_boot_logs "$LOGDIR/discovery-failure"
     if [ "${DMESG_SCAN:-1}" -eq 1 ]; then
       scan_audio_dmesg "$LOGDIR/discovery-failure"
       audio_remoteproc_report_health "$LOGDIR/discovery-failure" || true
@@ -7303,15 +7428,46 @@ audio_wait_for_alsa_registration() {
     return 1
   fi
   AUDIO_REMOTE_PROC_REASON=""
+  # A missing card or PCM that already timed out for an earlier test of this boot
+  # is not waited for again. Probe once, fail at once if it is still missing,
+  # otherwise forget the earlier failure and carry on.
+  awfar_card_gate="alsa-card"
+  awfar_pcm_gate="alsa-pcm-$awfar_direction"
+  awfar_known=""
+  for awfar_gate in "$awfar_card_gate" "$awfar_pcm_gate"; do
+    if audio_boot_gate_failure "$awfar_gate"; then
+      awfar_known="$AUDIO_BOOT_GATE_REASON"
+      awfar_timeout=0
+      log_info "ALSA $awfar_direction registration already timed out earlier in this boot, probing once without waiting: $awfar_known"
+      break
+    fi
+  done
   if audio_card_wait_for_cards "$awfar_timeout" "" "$awfar_direction"; then
+    if [ -n "$awfar_known" ]; then
+      audio_boot_gate_clear "$awfar_card_gate"
+      audio_boot_gate_clear "$awfar_pcm_gate"
+    fi
     log_info "ALSA $awfar_direction PCM registration is ready"
     if [ -n "${LOGDIR:-}" ]; then
       audio_collect_remoteproc_diagnostics "$LOGDIR/remoteproc-preflight" || return 1
     fi
     return 0
   fi
+  if [ -n "$awfar_known" ] && [ -z "$AUDIO_REMOTE_PROC_REASON" ]; then
+    AUDIO_REMOTE_PROC_REASON="ALSA $awfar_direction registration already timed out earlier in this boot ($awfar_known) and is still incomplete, not repeating the wait"
+    export AUDIO_REMOTE_PROC_REASON
+    log_fail "$AUDIO_REMOTE_PROC_REASON"
+    return 1
+  fi
   if [ -z "$AUDIO_REMOTE_PROC_REASON" ]; then
     AUDIO_REMOTE_PROC_REASON="ALSA $awfar_direction registration timed out within ${awfar_timeout}s after audio remoteproc preparation, check sound-card probe, DT and image topology"
+    # No valid card at all fails every direction, a card without this
+    # direction's PCM fails only that direction.
+    if [ "$(audio_card_count_valid_cards)" -gt 0 ] 2>/dev/null; then
+      audio_boot_gate_record_failure "$awfar_pcm_gate" "no $awfar_direction PCM registered within ${awfar_timeout}s"
+    else
+      audio_boot_gate_record_failure "$awfar_card_gate" "no sound card registered within ${awfar_timeout}s"
+    fi
   fi
   export AUDIO_REMOTE_PROC_REASON
   log_fail "$AUDIO_REMOTE_PROC_REASON"

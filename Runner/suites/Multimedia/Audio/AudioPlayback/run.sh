@@ -950,6 +950,7 @@ if [ -z "$AUDIO_BACKEND" ]; then
         if [ "$AUDIO_PLAYBACK_ROUTE_EXPLICIT" -eq 1 ] ||
            [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
           log_fail "$TESTNAME FAIL - requested or applicable playback route '$SINK_REQUESTED' is unavailable, no managed backend is running and direct ALSA discovery failed: ${AUDIO_ALSA_PLAYBACK_REASON:-probe failed}"
+          audio_report_audio_server_boot_logs "$LOGDIR/server-failure"
           echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
           exit 1
         fi
@@ -961,6 +962,7 @@ if [ -z "$AUDIO_BACKEND" ]; then
     if [ "$AUDIO_PLAYBACK_ROUTE_EXPLICIT" -eq 1 ] ||
        [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
       log_fail "$TESTNAME FAIL - requested or applicable playback route '$SINK_REQUESTED' is unavailable, backend bootstrap failed and direct ALSA discovery found no matching route: ${AUDIO_ALSA_PLAYBACK_REASON:-probe failed}"
+      audio_report_audio_server_boot_logs "$LOGDIR/server-failure"
       echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
       exit 1
     fi
@@ -1057,6 +1059,7 @@ if [ "$backend_ok" -ne 1 ]; then
      [ -n "$AUDIO_BACKEND_REQUESTED" ] ||
      [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
     log_fail "$TESTNAME FAIL - requested or applicable playback route '$SINK_REQUESTED' could not be validated on backend '$AUDIO_BACKEND' or direct ALSA, reason=${AUDIO_ALSA_PLAYBACK_REASON:-backend unavailable}"
+    audio_report_audio_server_boot_logs "$LOGDIR/server-failure"
     echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
     exit 1
   fi

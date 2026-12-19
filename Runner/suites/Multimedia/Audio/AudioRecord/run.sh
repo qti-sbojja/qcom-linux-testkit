@@ -703,6 +703,7 @@ if [ -z "$AUDIO_BACKEND" ]; then
       if [ "$AUDIO_CAPTURE_ROUTE_EXPLICIT" -eq 1 ] ||
          [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
         log_fail "$TESTNAME FAIL - audio runtime is applicable but no managed recording backend or direct ALSA capture path is usable, reason=${AUDIO_ALSA_CAPTURE_REASON:-capture path unavailable}, verify sound-card registration, topology, UCM, mixer routing, and image audio packages"
+        audio_report_audio_server_boot_logs "$LOGDIR/server-failure"
         echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
         exit 1
       fi
@@ -790,6 +791,7 @@ if [ "$backend_ok" -ne 1 ]; then
     else
       log_fail "$TESTNAME FAIL - requested or applicable recording backend is unavailable: $AUDIO_BACKEND"
     fi
+    audio_report_audio_server_boot_logs "$LOGDIR/server-failure"
     echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
     exit 1
   fi
@@ -957,6 +959,7 @@ if [ -z "$SRC_ID" ] && [ -z "$AUDIO_BACKEND_REQUESTED" ] &&
     if [ "$AUDIO_CAPTURE_ROUTE_EXPLICIT" -eq 1 ] ||
        [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
       log_fail "$TESTNAME FAIL - audio runtime is applicable but no physical PipeWire $SRC_CHOICE source or matching direct ALSA capture path is usable, reason=${AUDIO_ALSA_CAPTURE_REASON:-capture path unavailable}, verify sound-card registration, topology, UCM, mixer routing, and image audio packages"
+      audio_report_audio_server_boot_logs "$LOGDIR/server-failure"
       echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
       exit 1
     fi
@@ -1036,6 +1039,7 @@ if [ -z "$SRC_ID" ]; then
      [ -n "$AUDIO_BACKEND_REQUESTED" ] ||
      [ "$audio_remoteproc_rc" -eq 0 ] 2>/dev/null; then
     log_fail "$TESTNAME FAIL - requested source '$SOURCE_REQUESTED' is unavailable on ready audio backends (${BACKENDS_TO_TRY:-unknown}), discovered_route='${SRC_CHOICE:-none}' reason=${AUDIO_ALSA_CAPTURE_REASON:-managed source not found}, verify the capture route, UCM data, and image audio configuration"
+    audio_report_audio_server_boot_logs "$LOGDIR/server-failure"
     echo "$RESULT_TESTNAME FAIL" >"$RES_FILE"
     exit 1
   fi
